@@ -1,0 +1,4 @@
+interface:
+  display_name: "AgentBox Desktop QA"
+  short_description: "Run Linux X11 desktop and Electron GUI QA in GMI AgentBox v2"
+  default_prompt: "Use $agentbox-desktop-qa to launch a virtual X11 desktop in GMI AgentBox v2, test this Linux or Electron app, and return screenshots and findings."

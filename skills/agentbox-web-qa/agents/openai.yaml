@@ -1,0 +1,4 @@
+interface:
+  display_name: "AgentBox Web QA"
+  short_description: "Run Playwright browser QA with screenshots and MP4 videos in GMI AgentBox v2"
+  default_prompt: "Use $agentbox-web-qa to test this URL on a Medium AgentBox sandbox, record screenshots and an MP4 walkthrough, and report any issues."

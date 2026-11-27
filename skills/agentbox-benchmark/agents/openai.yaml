@@ -1,0 +1,4 @@
+interface:
+  display_name: "AgentBox Benchmark"
+  short_description: "Benchmark GMI AgentBox v2 sandbox sizes for boot, I/O, CPU, and Chromium speed"
+  default_prompt: "Use $agentbox-benchmark to benchmark these GMI AgentBox v2 template IDs across sandbox sizes and summarize the JSONL results."

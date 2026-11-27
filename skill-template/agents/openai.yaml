@@ -1,0 +1,4 @@
+interface:
+  display_name: "AgentBox Your Skill"
+  short_description: "Short one-line description for agent discovery"
+  default_prompt: "Use $agentbox-your-skill to run this workflow in a GMI AgentBox v2 sandbox."

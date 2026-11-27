@@ -9,12 +9,39 @@ from random import Random
 import sys
 from time import perf_counter
 
-from agentbox import ASSETS, PYTHON, load_local_env, positive_seconds
 
-
+SKILL_DIR = Path(__file__).resolve().parents[1]
+ASSETS = SKILL_DIR / "assets"
+PYTHON = "/opt/agentbox-qa/bin/python"
 PROBE = "/tmp/agentbox-qa-benchmark.py"
 TRANSFER_FILE = "/tmp/agentbox-qa-benchmark.bin"
 PAYLOAD = Random(0).randbytes(1024 * 1024)
+
+
+def load_local_env():
+    candidates = [Path.cwd(), SKILL_DIR.parents[1]]
+    if SKILL_DIR.parents[1].name == ".agents":
+        candidates.append(SKILL_DIR.parents[2])
+    seen = set()
+    for base in candidates:
+        env_file = base / ".env"
+        if env_file in seen or not env_file.is_file():
+            continue
+        seen.add(env_file)
+        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
+            name, _, value = line.partition("=")
+            name, value = name.strip(), value.strip()
+            if name in ("GMI_SANDBOX_API_KEY", "GMI_SANDBOX_IDC_NAME") and value:
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                os.environ.setdefault(name, value)
+
+
+def positive_seconds(value):
+    seconds = int(value)
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("Use a positive integer")
+    return seconds
 
 
 def case(value):
@@ -36,11 +63,15 @@ def run_trial(client, product, template, trial, ttl, not_found):
     sandbox = None
     start = perf_counter()
     try:
-        sandbox = client.sandboxes.create(template_id=template, timeout=ttl)
+        sandbox = client.sandboxes.create(
+            template_id=template,
+            timeout=ttl,
+            metadata={"skill": "agentbox-benchmark", "product": product, "trial": str(trial)},
+        )
         row["sandbox_id"] = sandbox.sandbox_id
         row["create_ms"] = round((perf_counter() - start) * 1000, 2)
         stage = "readiness"
-        sandbox.wait_until_running()
+        sandbox.wait_until_running(timeout=120)
         row["create_to_observed_running_ms"] = round((perf_counter() - start) * 1000, 2)
         stage = "connect"
         sandbox.connect()
@@ -102,7 +133,9 @@ def main():
     args = parser.parse_args()
     load_local_env()
     if not os.environ.get("GMI_SANDBOX_API_KEY"):
-        parser.error("Set GMI_SANDBOX_API_KEY in the project .env or shell")
+        parser.error("Set GMI_SANDBOX_API_KEY (Compute API key) in .env or shell")
+    if not os.environ.get("GMI_SANDBOX_IDC_NAME"):
+        parser.error("Set GMI_SANDBOX_IDC_NAME (e.g. us-central-iowa16) in .env or shell")
     try:
         from sandbox_sdk import NotFoundError, SandboxClient
     except ImportError:

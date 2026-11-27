@@ -1,6 +1,7 @@
-"""Provision AgentBox v2 sandboxes and run functional UI tests."""
+"""Provision AgentBox v2 sandboxes and run virtual X11 Linux desktop / Electron QA."""
 
 import argparse
+import json
 import os
 from pathlib import Path, PurePosixPath
 import shlex
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 ASSETS = SKILL_DIR / "assets"
-SMOKE_DIR = "/home/pwuser/agentbox-smoke"
+SMOKE_DIR = "/home/pwuser/agentbox-desktop-smoke"
 PYTHON = "/opt/agentbox-qa/bin/python"
 DISPLAY = ":99"
 SCREEN = "/home/pwuser/.agentbox-screen.png"
@@ -29,27 +30,25 @@ done
 openbox &
 wait "$xpid"
 """
-SMOKE_CASES = {
-    "web": ("web_smoke.py", PYTHON, ("web.png", "trace.zip")),
-    "desktop": ("desktop_smoke.py", f"xvfb-run -a {PYTHON}", ("desktop.png",)),
-}
 
 
 def load_local_env():
-    project = SKILL_DIR.parents[1]
-    if project.name == ".agents":
-        project = project.parent
-    try:
-        lines = (project / ".env").read_text(encoding="utf-8-sig").splitlines()
-    except FileNotFoundError:
-        return
-    for line in lines:
-        name, _, value = line.partition("=")
-        name, value = name.strip(), value.strip()
-        if name in ("GMI_SANDBOX_API_KEY", "GMI_SANDBOX_IDC_NAME") and value:
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                value = value[1:-1]
-            os.environ.setdefault(name, value)
+    candidates = [Path.cwd(), SKILL_DIR.parents[1]]
+    if SKILL_DIR.parents[1].name == ".agents":
+        candidates.append(SKILL_DIR.parents[2])
+    seen = set()
+    for base in candidates:
+        env_file = base / ".env"
+        if env_file in seen or not env_file.is_file():
+            continue
+        seen.add(env_file)
+        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
+            name, _, value = line.partition("=")
+            name, value = name.strip(), value.strip()
+            if name in ("GMI_SANDBOX_API_KEY", "GMI_SANDBOX_IDC_NAME") and value:
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                os.environ.setdefault(name, value)
 
 
 def positive_seconds(value):
@@ -70,30 +69,36 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="action", required=True)
     commands.add_parser("catalog", help="List products for the configured data center")
-    template = commands.add_parser("template", help="Build the bundled QA template")
+    commands.add_parser("templates", help="List templates in the configured data center")
+    commands.add_parser("sandboxes", help="List active sandboxes in the configured data center")
+
+    template = commands.add_parser("template", help="Build the bundled desktop QA template")
     template.add_argument("name")
-    template.add_argument("--product", required=True)
+    template.add_argument("--product", default="gmi.sandbox.medium")
     template.add_argument("--key", help="Reuse this idempotency key after an ambiguous response")
     template.add_argument("--wait", type=positive_seconds, default=900)
+
     template_status = commands.add_parser("wait-template", help="Wait for an existing template")
     template_status.add_argument("id")
     template_status.add_argument("--wait", type=positive_seconds, default=900)
+
+    commands.add_parser("delete-template", help="Delete a template by ID").add_argument("id")
 
     for name in ("create", "smoke"):
         command = commands.add_parser(name, help=f"{name.capitalize()} using a ready template")
         command.add_argument("template_id")
         command.add_argument("--ttl", type=positive_seconds, default=1200)
         if name == "smoke":
-            command.add_argument("--mode", choices=("web", "desktop", "both"), default="both")
             command.add_argument("--output", type=Path, default=Path("artifacts"))
 
-    execute = commands.add_parser("exec", help="Run one shell command inside a sandbox")
-    execute.add_argument("id")
-    execute.add_argument("command")
-    execute.add_argument("--seconds", type=positive_seconds, default=120)
-    execute.add_argument("--detach", action="store_true", help="Submit without waiting for completion")
-    desktop = commands.add_parser("desktop", help="Start and operate a virtual Linux desktop")
-    controls = desktop.add_subparsers(dest="control", required=True)
+    ex = commands.add_parser("exec", help="Run one shell command inside a sandbox")
+    ex.add_argument("id")
+    ex.add_argument("command")
+    ex.add_argument("--seconds", type=positive_seconds, default=120)
+    ex.add_argument("--detach", action="store_true", help="Submit without waiting for completion")
+
+    desktop_cmd = commands.add_parser("desktop", help="Start and operate a virtual Linux desktop")
+    controls = desktop_cmd.add_subparsers(dest="control", required=True)
     start = controls.add_parser("start", help=f"Start Xvfb and Openbox on display {DISPLAY}")
     start.add_argument("id")
     start.add_argument("--seconds", type=positive_seconds, default=900)
@@ -111,6 +116,7 @@ def parser():
     typing = controls.add_parser("type", help="Type non-secret text")
     typing.add_argument("id")
     typing.add_argument("value")
+
     commands.add_parser("status", help="Show sandbox state").add_argument("id")
     commands.add_parser("delete", help="Request permanent sandbox deletion").add_argument("id")
     for name, help_text in (("put", "Upload one file"), ("get", "Download one file")):
@@ -126,7 +132,6 @@ def execute(sandbox, command, seconds, *, detach=False):
     if detach:
         print("Command submitted.", flush=True)
         return 0
-    # Poll beyond the data plane's synchronous wait limit.
     completed = execution.wait(timeout=seconds + 15) or execution
     print(completed.stdout or "", end="", flush=True)
     print(completed.stderr or "", end="", file=sys.stderr, flush=True)
@@ -144,34 +149,34 @@ def download(sandbox, remote, local):
 
 def smoke(sandbox, args, not_found):
     paths = args.output / sandbox.sandbox_id
-    cases = SMOKE_CASES if args.mode == "both" else (args.mode,)
     failed = False
-    sandbox.wait_until_running()
+    sandbox.wait_until_running(timeout=120)
     sandbox.connect()
     if execute(sandbox, f"mkdir -p {SMOKE_DIR}", 20):
         return 1
-    for case in cases:
-        script, interpreter, artifacts = SMOKE_CASES[case]
-        sandbox.files.upload(str(ASSETS / script), f"{SMOKE_DIR}/{script}")
-        failed |= execute(sandbox, f"cd {SMOKE_DIR} && {interpreter} {script}", 90) != 0
-        for artifact in artifacts:
-            try:
-                download(sandbox, f"{SMOKE_DIR}/{artifact}", paths / artifact)
-            except not_found:
-                print(f"Missing artifact: {artifact}", file=sys.stderr)
-                failed = True
+    sandbox.files.upload(str(ASSETS / "desktop_smoke.py"), f"{SMOKE_DIR}/desktop_smoke.py")
+    failed |= execute(sandbox, f"cd {SMOKE_DIR} && xvfb-run -a {PYTHON} desktop_smoke.py", 90) != 0
+    try:
+        download(sandbox, f"{SMOKE_DIR}/desktop.png", paths / "desktop.png")
+    except not_found:
+        print("Missing artifact: desktop.png", file=sys.stderr)
+        failed = True
     print(f"Artifacts directory: {paths}")
     return int(failed)
 
 
 def launch(client, args, not_found):
-    sandbox = client.sandboxes.create(template_id=args.template_id, timeout=args.ttl)
+    sandbox = client.sandboxes.create(
+        template_id=args.template_id,
+        timeout=args.ttl,
+        metadata={"skill": "agentbox-desktop-qa", "purpose": args.action},
+    )
     keep = False
     try:
         print(sandbox.sandbox_id, flush=True)
         if args.action == "smoke":
             return smoke(sandbox, args, not_found)
-        sandbox.wait_until_running()
+        sandbox.wait_until_running(timeout=120)
         keep = True
         return 0
     finally:
@@ -208,12 +213,36 @@ def desktop(sandbox, args):
 
 def dispatch(client, args, not_found):
     action = args.action
+    idc = os.getenv("GMI_SANDBOX_IDC_NAME")
     if action == "catalog":
-        idc = os.getenv("GMI_SANDBOX_IDC_NAME")
-        if not idc:
-            print("Set GMI_SANDBOX_IDC_NAME to the data center to list.", file=sys.stderr)
-            return 2
-        print(client.product_specifications.list(idc_name=idc))
+        print(json.dumps(client.product_specifications.list(idc_name=idc), indent=2, default=str))
+        return 0
+    if action == "templates":
+        page = client.templates.list(idc_name=idc, page=1, page_size=50)
+        rows = [
+            {
+                "id": t.template_id,
+                "name": t.data.get("name") or getattr(t, "name", None),
+                "product": t.data.get("product"),
+                "status": str(t.latest_build_status),
+                "idc": t.data.get("idc_name"),
+            }
+            for t in page.items
+        ]
+        print(json.dumps(rows, indent=2))
+        return 0
+    if action == "sandboxes":
+        page = client.sandboxes.list(idc_name=idc, page=1, page_size=50)
+        rows = [
+            {
+                "id": s.sandbox_id,
+                "state": str(s.state),
+                "metadata": s.data.get("metadata"),
+                "end_at": s.data.get("end_at"),
+            }
+            for s in page.items
+        ]
+        print(json.dumps(rows, indent=2))
         return 0
     if action == "template":
         key = args.key or str(uuid4())
@@ -230,6 +259,10 @@ def dispatch(client, args, not_found):
         return 0
     if action == "wait-template":
         client.templates.get(args.id).wait_until_ready(timeout=args.wait)
+        return 0
+    if action == "delete-template":
+        client.templates.get(args.id).delete()
+        print(f"Deleted template: {args.id}")
         return 0
     if action in ("create", "smoke"):
         return launch(client, args, not_found)
@@ -257,7 +290,10 @@ def main():
     args = parser().parse_args()
     load_local_env()
     if not os.environ.get("GMI_SANDBOX_API_KEY"):
-        print("Set GMI_SANDBOX_API_KEY in the project .env or shell.", file=sys.stderr)
+        print("Set GMI_SANDBOX_API_KEY (Compute API key) in .env or shell.", file=sys.stderr)
+        return 2
+    if not os.environ.get("GMI_SANDBOX_IDC_NAME"):
+        print("Set GMI_SANDBOX_IDC_NAME (e.g. us-central-iowa16) in .env or shell.", file=sys.stderr)
         return 2
     try:
         from sandbox_sdk import NotFoundError, SandboxClient

@@ -1,4 +1,0 @@
-interface:
-  display_name: "GMI AgentBox QA"
-  short_description: "Run web and desktop QA in GMI Cloud sandboxes"
-  default_prompt: "Use $gmi-agentbox to test my app in an AgentBox sandbox and collect evidence."

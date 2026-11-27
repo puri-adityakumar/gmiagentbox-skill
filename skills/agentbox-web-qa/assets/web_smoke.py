@@ -1,6 +1,9 @@
-"""Run a browser login and logout against a loopback-only fixture."""
+"""Run a browser login/logout and MP4 video smoke check against a loopback fixture."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import shutil
+import subprocess
 from threading import Thread
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -20,6 +23,9 @@ TOKEN = uuid4().hex
 
 
 class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
     def html(self, body, status=200):
         payload = f'<!doctype html><html lang="en"><title>QA fixture</title>{body}</html>'.encode()
         self.send_response(status)
@@ -59,9 +65,15 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 def run_browser(url):
+    video_dir = Path("videos")
+    video_dir.mkdir(exist_ok=True)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
-        context = browser.new_context()
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 720},
+            record_video_dir=str(video_dir),
+            record_video_size={"width": 1280, "height": 720},
+        )
         context.tracing.start(screenshots=True, snapshots=True)
         page = context.new_page()
         page.set_default_timeout(5000)
@@ -87,7 +99,23 @@ def run_browser(url):
             raise
         finally:
             context.tracing.stop(path="trace.zip")
+            video_path = page.video.path() if page.video else None
+            context.close()
             browser.close()
+
+    if video_path and Path(video_path).exists():
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("System ffmpeg is not installed in the template image")
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-i", str(video_path),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                "smoke.mp4",
+            ],
+            check=True,
+        )
 
 
 if __name__ == "__main__":
@@ -99,4 +127,4 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
             thread.join()
-    print("Web smoke passed: access control, invalid login, login, reload, and logout.")
+    print("Web smoke passed: login, invalid login, reload, logout, screenshot, trace, and MP4 video.")
